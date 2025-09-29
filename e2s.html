@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Excel转SQL工具</title>
+  <style>
+    body {
+      font-family: Arial, sans-serif;
+      max-width: 800px;
+      margin: 0 auto;
+      padding: 20px;
+      background-color: #f5f5f5;
+    }
+
+    .container {
+      background-color: white;
+      padding: 20px;
+      border-radius: 8px;
+      box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1);
+    }
+
+    .upload-area {
+      border: 2px dashed #ccc;
+      padding: 20px;
+      text-align: center;
+      margin: 20px 0;
+      border-radius: 4px;
+      cursor: pointer;
+    }
+
+    .upload-area.dragover {
+      border-color: #4CAF50;
+      background-color: #e8f5e9;
+    }
+
+    #controls {
+      margin-bottom: 12px;
+    }
+
+    button {
+      background-color: #4CAF50;
+      color: white;
+      padding: 10px 20px;
+      border: none;
+      border-radius: 4px;
+      cursor: pointer;
+      font-size: 16px;
+      margin-right: 8px;
+    }
+
+    button.clear {
+      background-color: #f44336;
+    }
+
+    #status {
+      margin-top: 10px;
+      padding: 10px;
+      border-radius: 4px;
+    }
+
+    .success {
+      background-color: #e8f5e9;
+      color: #2e7d32;
+    }
+
+    .error {
+      background-color: #ffebee;
+      color: #c62828;
+    }
+
+    /* 文件列表 */
+    #fileList {
+      list-style: none;
+      padding: 0;
+      margin: 10px 0;
+    }
+
+    #fileList li {
+      background: #fff;
+      margin-bottom: 6px;
+      padding: 8px 12px;
+      border-radius: 4px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
+    }
+
+    #fileList li button {
+      background: #e57373;
+      border: none;
+      color: white;
+      padding: 4px 8px;
+      font-size: 12px;
+      border-radius: 3px;
+      cursor: pointer;
+    }
+  </style>
+</head>
+
+<body>
+  <div class="container">
+    <h1>Excel 转 SQL 工具</h1>
+
+    <div id="dropZone" class="upload-area">
+      <p>将 Excel 文件拖放到此处，或</p>
+      <input type="file" id="fileInput" accept=".xls,.xlsx" multiple style="display:none">
+      <button onclick="fileInput.click()">选择文件</button>
+    </div>
+
+    <div id="controls">
+      <button id="convertBtn">转换并下载 SQL</button>
+      <button id="clearBtn" class="clear">清空列表</button>
+    </div>
+
+    <div style="margin: 10px 0;">
+      <label for="tableNameInput">表名：</label>
+      <input id="tableNameInput" type="text" placeholder="请填写表名（必填）" style="padding: 6px 8px; width: 60%; max-width: 320px;">
+    </div>
+
+    <div id="status"></div>
+
+    <ul id="fileList"></ul>
+  </div>
+
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
+  <script>
+    const dropZone = document.getElementById('dropZone');
+    const fileInput = document.getElementById('fileInput');
+    const convertBtn = document.getElementById('convertBtn');
+    const clearBtn = document.getElementById('clearBtn');
+    const statusDiv = document.getElementById('status');
+    const fileListEl = document.getElementById('fileList');
+    const tableNameInput = document.getElementById('tableNameInput');
+
+    // 用于存放用户选的文件
+    let filesList = [];
+
+    // 阻止默认并添加拖拽高亮
+    ['dragenter', 'dragover', 'dragleave', 'drop'].forEach(evt => {
+      dropZone.addEventListener(evt, e => {
+        e.preventDefault(); e.stopPropagation();
+      });
+    });
+    ['dragenter', 'dragover'].forEach(evt => {
+      dropZone.addEventListener(evt, () => dropZone.classList.add('dragover'));
+    });
+    ['dragleave', 'drop'].forEach(evt => {
+      dropZone.addEventListener(evt, () => dropZone.classList.remove('dragover'));
+    });
+
+    // 拖拽加入
+    dropZone.addEventListener('drop', e => {
+      const newFiles = Array.from(e.dataTransfer.files)
+        .filter(f => /\.(xls|xlsx)$/i.test(f.name));
+      addFiles(newFiles);
+      showStatus(`已选 ${filesList.length} 个文件`, 'success');
+    });
+
+    // 选择文件
+    fileInput.addEventListener('change', e => {
+      const newFiles = Array.from(e.target.files)
+        .filter(f => /\.(xls|xlsx)$/i.test(f.name));
+      addFiles(newFiles);
+      showStatus(`已选 ${filesList.length} 个文件`, 'success');
+    });
+
+    // 清空列表
+    clearBtn.addEventListener('click', () => {
+      filesList = [];
+      renderFileList();
+      showStatus('已清空文件列表', 'success');
+    });
+
+    // 开始转换并下载合并后的 SQL（表名必填 + 按表头动态生成字段）
+    convertBtn.addEventListener('click', async () => {
+      if (!filesList.length) {
+        showStatus('请先选择至少一个 Excel 文件', 'error');
+        return;
+      }
+
+      const rawTableName = (tableNameInput.value || '').trim();
+      if (!rawTableName) {
+        showStatus('请填写表名', 'error');
+        return;
+      }
+      const tableNameSql = `\`${rawTableName.replace(/`/g, '``')}\``;
+      showStatus('处理中，请稍候…', 'success');
+
+      let allSql = '';
+
+      for (const file of filesList) {
+        try {
+          const buffer = await file.arrayBuffer();
+          const workbook = XLSX.read(new Uint8Array(buffer), { type: 'array' });
+          // 读取工作簿的第一个工作表，列按表头动态生成
+          const firstSheetName = workbook.SheetNames && workbook.SheetNames.length ? workbook.SheetNames[0] : null;
+          if (!firstSheetName) {
+            console.warn(`${file.name} 未找到任何工作表，已跳过`);
+            continue;
+          }
+          const firstSheet = workbook.Sheets[firstSheetName];
+          const remoteVul = XLSX.utils.sheet_to_json(firstSheet, { header: 1 });
+          if (!remoteVul || !remoteVul.length) continue;
+
+          // 找到首个非空表头行
+          let headerRowIndex = -1;
+          for (let i = 0; i < remoteVul.length; i++) {
+            const row = remoteVul[i];
+            if (row && row.some(c => c !== undefined && c !== null && String(c).trim() !== '')) {
+              headerRowIndex = i;
+              break;
+            }
+          }
+          if (headerRowIndex === -1) continue;
+
+          const headers = remoteVul[headerRowIndex].map(h => String(h).trim());
+
+          // 移除 TCP 行继承逻辑
+
+          // 列名 SQL
+          const columnsSql = headers.map(h => `\`${h.replace(/`/g, '``')}\``).join(',');
+
+          // 数据行
+          for (let i = headerRowIndex + 1; i < remoteVul.length; i++) {
+            const row = remoteVul[i] || [];
+            const isEmptyRow = row.every(c => c === undefined || c === null || String(c).trim() === '');
+            if (isEmptyRow) continue;
+
+            const values = headers.map((_, colIdx) => {
+              const v = row[colIdx];
+              if (v === undefined || v === null || String(v).trim() === '') return 'NULL';
+              return `'${safeValue(v)}'`;
+            });
+
+            allSql += `INSERT INTO ${tableNameSql} (${columnsSql}) VALUES (${values.join(',')});\n`;
+          }
+        } catch (err) {
+          console.error('处理失败', file.name, err);
+        }
+      }
+
+      // 下载合并后的 SQL
+      const blob = new Blob([allSql], { type: 'text/plain' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'merged_inserts.sql';
+      document.body.appendChild(a);
+      a.click();
+      URL.revokeObjectURL(url);
+      document.body.removeChild(a);
+
+      showStatus('已生成并下载 merged_inserts.sql', 'success');
+    });
+
+    // 添加文件并去重
+    function addFiles(newFiles) {
+      newFiles.forEach(f => {
+        if (!filesList.some(x => x.name === f.name && x.size === f.size)) {
+          filesList.push(f);
+        }
+      });
+      renderFileList();
+    }
+
+    // 渲染文件列表
+    function renderFileList() {
+      fileListEl.innerHTML = '';
+      filesList.forEach((file, idx) => {
+        const li = document.createElement('li');
+        li.textContent = file.name;
+        const btn = document.createElement('button');
+        btn.textContent = '删除';
+        btn.onclick = () => {
+          filesList.splice(idx, 1);
+          renderFileList();
+          showStatus(`已选 ${filesList.length} 个文件`, 'success');
+        };
+        li.appendChild(btn);
+        fileListEl.appendChild(li);
+      });
+    }
+
+    // 转义单引号和去除换行
+    function safeValue(v) {
+      if (v == null) return '';
+      // 转成字符串
+      let s = String(v)
+        .replace(/\\/g, '\\\\')     // 先转义反斜杠
+        .replace(/'/g, "''")        // 再转义单引号
+        .replace(/[\r\n]/g, ' ');    // 去掉换行
+
+      // 防止 Excel 打开时当公式执行
+      if (/^[=+\-@]/.test(s)) {
+        s = ' ' + s;
+      }
+      return s;
+    }
+
+    // 状态显示
+    function showStatus(msg, cls) {
+      statusDiv.textContent = msg;
+      statusDiv.className = cls;
+    }
+  </script>
+</body>
+
+</html>
